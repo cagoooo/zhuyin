@@ -62,6 +62,13 @@
             -webkit-tap-highlight-color: transparent;
         }
 
+        /* 避免 iOS 快速連點被當成雙擊放大（user-scalable=no 在 iOS 會被忽略） */
+        button,
+        .btn,
+        .bopomofo-btn {
+            touch-action: manipulation;
+        }
+
         html,
         body {
             height: 100%;
@@ -712,8 +719,8 @@
         .bopomofo-btn {
             font-family: 'Comic Neue', sans-serif;
             font-weight: 700;
-            width: clamp(35px, 8.5vw, 48px);
-            height: clamp(35px, 8.5vw, 48px);
+            width: clamp(40px, 9.5vw, 48px);
+            height: clamp(40px, 9.5vw, 48px);
             font-size: clamp(18px, 4vw, 26px);
             margin: 3px;
             transition: all 0.15s cubic-bezier(0.175, 0.885, 0.32, 1.275);
@@ -2270,7 +2277,7 @@
 
             storageReady.then(loadAllData);
             let currentLevelIndex = 0, lives = 3, currentQuestions = [], currentQuestionIndex = 0, correctAnswersInLevel = 0, userAnswer = '', isChecking = false, activeScreen = 'start', levelResults = [], isMuted = false;
-            let audioContext, bgmInterval, countdownInterval, timeRemaining;
+            let audioContext, bgmInterval, countdownInterval, timeRemaining, timerDeadline = 0, timerPausedMs = null;
             let confirmCallback = null;
 
             // --- 吉祥物控制邏輯 (v3.2.0) ---
@@ -2576,6 +2583,10 @@
                 if (!audioContext) {
                     audioContext = new (window.AudioContext || window.webkitAudioContext)();
                 }
+                // 第一次手勢內解除 AudioContext 暫停（合成音後備路徑才聽得到）
+                if (audioContext.state === 'suspended') audioContext.resume().catch(() => { });
+                // 預先載入音效，之後重複使用
+                ['touch', 'correct', 'wrong'].forEach(getSoundPool);
                 // 解除 iOS/Safari 及各類行動裝置的 TTS 語音限制
                 if ('speechSynthesis' in window) {
                     const silentUtterance = new SpeechSynthesisUtterance('');
@@ -2584,9 +2595,19 @@
                 }
             }
             function playNote(frequency, type = 'sine', duration = 0.1) { if (isMuted || !audioContext) return; try { const o = audioContext.createOscillator(), g = audioContext.createGain(); o.connect(g); g.connect(audioContext.destination); o.type = type; o.frequency.setValueAtTime(frequency, audioContext.currentTime); g.gain.setValueAtTime(0.2, audioContext.currentTime); g.gain.exponentialRampToValueAtTime(0.00001, audioContext.currentTime + duration); o.start(); o.stop(audioContext.currentTime + duration); } catch (e) { } }
+            const soundPools = {};
+            function getSoundPool(type) {
+                // 每種音效保留一小組 Audio 元素輪流播，不再每次 new Audio 重新載入解碼
+                if (!soundPools[type]) {
+                    soundPools[type] = { index: 0, items: [0, 1, 2].map(() => { const a = new Audio(`./assets/sounds/${type}.mp3`); a.preload = 'auto'; return a; }) };
+                }
+                return soundPools[type];
+            }
             function playSound(type) {
                 // 優先使用實體音檔
-                const audio = new Audio(`./assets/sounds/${type}.mp3`);
+                const pool = getSoundPool(type);
+                const audio = pool.items[pool.index++ % pool.items.length];
+                try { audio.currentTime = 0; } catch (e) { }
                 audio.play().catch(() => {
                     // Fallback 到合成音
                     if (type === 'correct') playNote(600, 'sine', 0.5);
@@ -2735,9 +2756,32 @@
                 }
             }
 
+            // 換題排程：到時間或點一下畫面都會進下一題，同一次排程只會執行一次
+            let pendingAdvance = null, hintHideTimer;
+            function scheduleAdvance(delay, fn) {
+                const entry = { done: false, armedAt: Date.now() + 400 }; // 400ms 內的點擊（含觸發判題的那一下）不算跳過
+                entry.run = () => {
+                    if (entry.done) return;
+                    entry.done = true;
+                    clearTimeout(entry.timer);
+                    if (pendingAdvance === entry) pendingAdvance = null;
+                    fn();
+                };
+                if (pendingAdvance) pendingAdvance.run();
+                entry.timer = setTimeout(entry.run, delay);
+                pendingAdvance = entry;
+            }
+            function skipAdvance(e) {
+                if (!pendingAdvance || activeScreen !== 'game' || Date.now() < pendingAdvance.armedAt) return;
+                if (e.target && e.target.closest && e.target.closest('button, #confirm-modal-overlay')) return;
+                pendingAdvance.run();
+            }
+            document.addEventListener('click', skipAdvance);
+            document.addEventListener('keydown', skipAdvance);
+
             function checkAnswer(timeoutObj = false) {
                 if (isChecking) return; isChecking = true;
-                clearInterval(countdownInterval);
+                stopTimer();
                 const correctAnswer = currentQuestions[currentQuestionIndex].bopomofo;
                 const isCorrect = !timeoutObj && userAnswer === correctAnswer;
                 levelResults.push({ question: currentQuestions[currentQuestionIndex], isCorrect: isCorrect });
@@ -2772,7 +2816,7 @@
                         timeRemaining += TIME_ADD_PER_QUESTION;
                     }
 
-                    setTimeout(() => { interactionArea.classList.remove('correct'); currentQuestionIndex++; loadQuestion(); }, 2000);
+                    scheduleAdvance(1200, () => { interactionArea.classList.remove('correct'); currentQuestionIndex++; loadQuestion(); });
                     updateStats(currentQuestions[currentQuestionIndex].bopomofo, true);
                 } else {
                     currentCombo = 0; comboDisplay.classList.remove('active'); // Reset Combo
@@ -2787,17 +2831,21 @@
                     answerHintCard.classList.remove('hide');
                     void answerHintCard.offsetWidth;
                     answerHintCard.classList.add('show');
-                    setTimeout(() => {
+                    clearTimeout(hintHideTimer);
+                    hintHideTimer = setTimeout(() => {
                         answerHintCard.classList.remove('show');
                         answerHintCard.classList.add('hide');
                     }, 1800);
 
                     feedbackMessage.textContent = timeoutObj ? `時間到！答案是 ${correctAnswer}` : `差一點點！是 ${correctAnswer}`; feedbackMessage.className = 'feedback-wrong';
                     interactionArea.classList.add('wrong');
-                    setTimeout(() => {
+                    scheduleAdvance(2500, () => {
+                        clearTimeout(hintHideTimer);
+                        answerHintCard.classList.remove('show');
+                        answerHintCard.classList.add('hide');
                         interactionArea.classList.remove('wrong');
                         if (lives <= 0) { endLevel(false); } else { currentQuestionIndex++; loadQuestion(); }
-                    }, 2500);
+                    });
                 }
             }
 
@@ -2865,7 +2913,7 @@
             }
 
             function endLevel(isSuccess) {
-                clearInterval(countdownInterval);
+                stopTimer();
                 const endScreen = screens.levelEnd, title = endScreen.querySelector('h2'), heartsDisplay = endScreen.querySelectorAll('.heart'), msg = endScreen.querySelector('p');
                 const heartsEarned = isSuccess ? lives : 0;
 
@@ -2943,7 +2991,7 @@
             }
 
             function startTimer() {
-                clearInterval(countdownInterval);
+                stopTimer();
                 if (currentLevelIndex < 3) return; // 前三關不計時
 
                 function updateTimeString() {
@@ -2953,15 +3001,41 @@
                 }
                 updateTimeString();
 
+                // 以到期時間戳計算剩餘秒數，分頁被節流也不會變慢
+                timerPausedMs = null;
+                timerDeadline = Date.now() + timeRemaining * 1000;
+                runTimerInterval(updateTimeString);
+            }
+            function runTimerInterval(updateTimeString) {
+                clearInterval(countdownInterval);
                 countdownInterval = setInterval(() => {
-                    timeRemaining--;
+                    timeRemaining = Math.max(0, Math.ceil((timerDeadline - Date.now()) / 1000));
                     updateTimeString();
                     if (timeRemaining <= 0) {
                         clearInterval(countdownInterval);
                         checkAnswer(true); // Timeout Answer
                     }
-                }, 1000);
+                }, 250);
             }
+            function stopTimer() { clearInterval(countdownInterval); timerPausedMs = null; }
+            // 分頁隱藏時暫停倒數，回來接著算
+            document.addEventListener('visibilitychange', () => {
+                if (document.hidden) {
+                    if (countdownInterval && !isChecking && activeScreen === 'game' && currentLevelIndex >= 3 && timerDeadline) {
+                        timerPausedMs = Math.max(0, timerDeadline - Date.now());
+                        clearInterval(countdownInterval);
+                    }
+                } else if (timerPausedMs !== null) {
+                    timerDeadline = Date.now() + timerPausedMs;
+                    timerPausedMs = null;
+                    if (!isChecking && activeScreen === 'game') {
+                        runTimerInterval(() => {
+                            timeLeftSpan.textContent = `${timeRemaining} 秒`;
+                            if (timeRemaining <= 10) { timerDisplay.classList.add('timer-warning'); } else { timerDisplay.classList.remove('timer-warning'); }
+                        });
+                    }
+                }
+            });
 
             function loadQuestion() {
                 if (isEndlessMode && currentQuestionIndex >= currentQuestions.length - 1) {
@@ -3048,7 +3122,8 @@
             function parseBopomofo(str) { const p = { c: '', m: '', f: '', t: '' }; let r = str; for (const t of bopomofoParts.tones) { if (r.includes(t)) { p.t = t; r = r.replace(t, ''); break; } } if (r.length > 0 && bopomofoParts.consonants.includes(r[0])) { p.c = r[0]; r = r.substring(1); } if (r.length > 0 && bopomofoParts.medials.includes(r[0])) { p.m = r[0]; r = r.substring(1); } p.f = r; return p; }
             function updateAnswerDisplay() { const p = parseBopomofo(userAnswer); let blockHTML = ''; const cH = p.c ? `<div class="consonant">${p.c}</div>` : ''; const vH = (p.m || p.f) ? `<div class="vowel-cluster">${p.m ? `<div class="medial">${p.m}</div>` : ''}${p.f ? `<div class="final">${p.f}</div>` : ''}</div>` : ''; if (specialStackConsonants.includes(p.c)) { const all = [p.c, p.m, p.f].filter(Boolean).join('<br>'); blockHTML = `<div class="phonetic-block-vertical">${all}</div>`; } else if (topSideConsonants.includes(p.c)) { blockHTML = `<div class="phonetic-block-vertical">${cH}${vH}</div>`; } else { blockHTML = `<div class="phonetic-block-horizontal">${cH}${vH}</div>`; } let finalHTML; if (p.t === '˙') { finalHTML = `<div class="phonetic-wrapper"><div class="light-tone-dot">˙</div>${blockHTML}</div>`; } else { const tH = p.t ? `<div class="tone-block">${p.t}</div>` : ''; finalHTML = `<div class="phonetic-block-wrapper">${blockHTML}${tH}</div>`; } bopomofoAnswer.innerHTML = finalHTML; }
             function getSymbolType(s) { if (bopomofoParts.consonants.includes(s)) return 'consonant'; if (bopomofoParts.tones.includes(s)) return 'tone'; if (bopomofoParts.medials.includes(s)) return 'medial'; if (bopomofoParts.finals.includes(s)) return 'final'; return null; }
-            function createKeyboard() { const groups = { consonants: bopomofoParts.consonants, vowels: allVowelsForButtons, tones: bopomofoParts.tones }; for (const group in groups) { const container = document.getElementById(group); groups[group].forEach(symbol => { const btn = document.createElement('button'); btn.className = 'bopomofo-btn'; btn.textContent = symbol; btn.onclick = () => { playSound('touch'); speakWord(symbol); let p = parseBopomofo(userAnswer); const type = getSymbolType(symbol); if (type === 'consonant') p.c = symbol; else if (type === 'tone') p.t = symbol; else if (type === 'medial') p.m = symbol; else if (type === 'final') p.f = symbol; userAnswer = p.c + p.m + p.f + p.t; updateAnswerDisplay(); }; container.appendChild(btn); }); } }
+            let keySpeakTimer;
+            function createKeyboard() { const groups = { consonants: bopomofoParts.consonants, vowels: allVowelsForButtons, tones: bopomofoParts.tones }; for (const group in groups) { const container = document.getElementById(group); groups[group].forEach(symbol => { const btn = document.createElement('button'); btn.className = 'bopomofo-btn'; btn.textContent = symbol; btn.onclick = () => { playSound('touch'); clearTimeout(keySpeakTimer); keySpeakTimer = setTimeout(() => speakWord(symbol), 60); let p = parseBopomofo(userAnswer); const type = getSymbolType(symbol); if (type === 'consonant') p.c = symbol; else if (type === 'tone') p.t = symbol; else if (type === 'medial') p.m = symbol; else if (type === 'final') p.f = symbol; userAnswer = p.c + p.m + p.f + p.t; updateAnswerDisplay(); }; container.appendChild(btn); }); } }
 
             const allButtons = document.querySelectorAll('.btn');
             allButtons.forEach(btn => btn.addEventListener('click', () => playSound('touch')));
@@ -3113,7 +3188,7 @@
                 updateAnswerDisplay();
             });
             document.getElementById('quit-level-btn').addEventListener('click', () => {
-                clearInterval(countdownInterval);
+                stopTimer();
                 currentCombo = 0;
                 showConfirm('❓ 確定要放棄嗎？', '這一關的進度將不會儲存喔！要回地圖選單嗎？', () => {
                     showScreen('levelSelect');

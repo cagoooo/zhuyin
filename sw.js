@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'bopomofo-';
-const CACHE_NAME = CACHE_PREFIX + 'v3.1.1';
+const CACHE_NAME = CACHE_PREFIX + 'v3.1.2';
 const ASSETS_TO_CACHE = [
     './',
     './index.html',
